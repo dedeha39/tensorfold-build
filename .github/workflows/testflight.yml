@@ -4,11 +4,11 @@
 #   IOS_DIST_P12_BASE64     Apple Distribution certificate + private key (.p12), base64
 #   IOS_DIST_P12_PASSWORD   password of that .p12
 #   IOS_PROFILE_BASE64      App Store provisioning profile (.mobileprovision), base64
+#   ASC_KEY_P8              App Store Connect API key: the .p8 file's text as is (base64 of it also works)
 #   ASC_KEY_ID              App Store Connect API key ID
 #   ASC_ISSUER_ID           App Store Connect API issuer ID
-#   ASC_KEY_P8_BASE64       App Store Connect API key (.p8), base64
-# Repository variable (Settings > Secrets and variables > Actions > Variables):
-#   BUNDLE_ID               e.g. com.dedeha39.pocket35b (must match the App ID and the profile)
+# Optional variable BUNDLE_ID (default com.dedeha39.pocket35b).
+# Nothing personal is kept in this repository, and the team ID and certificate name are masked in the logs.
 #
 # The engine source lives on this repository's `engine` branch (ThinkOffApp/TensorFold at the commit in ENGINE_PINS.json).
 
@@ -29,7 +29,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 90
     env:
-      BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+      BUNDLE_ID: ${{ vars.BUNDLE_ID || 'com.dedeha39.pocket35b' }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
     steps:
       - name: Check out app
         uses: actions/checkout@v4
@@ -91,10 +93,17 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
 
           PROFILE="$RUNNER_TEMP/app.mobileprovision"
+          for v in P12_BASE64 P12_PASSWORD PROFILE_BASE64 ASC_KEY_ID ASC_ISSUER_ID; do
+            eval "[ -n \"\${$v:-}\" ]" || { echo "Missing secret for $v" >&2; exit 1; }
+          done
           echo "$PROFILE_BASE64" | base64 --decode > "$PROFILE"
           security cms -D -i "$PROFILE" > "$RUNNER_TEMP/profile.plist"
           UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
           TEAM=$(/usr/libexec/PlistBuddy -c 'Print TeamIdentifier:0' "$RUNNER_TEMP/profile.plist")
+          TEAM_NAME=$(/usr/libexec/PlistBuddy -c 'Print TeamName' "$RUNNER_TEMP/profile.plist" 2>/dev/null || true)
+          echo "::add-mask::$TEAM"
+          [ -z "$TEAM_NAME" ] || echo "::add-mask::$TEAM_NAME"
+          security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(.*\)".*/\1/p' | while read -r n; do echo "::add-mask::$n"; done
           APPID=$(/usr/libexec/PlistBuddy -c 'Print Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
           [ "$APPID" = "$TEAM.$BUNDLE_ID" ] || { echo "Profile is for $APPID, expected $TEAM.$BUNDLE_ID" >&2; exit 1; }
           /usr/libexec/PlistBuddy -c 'Print Entitlements:com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/profile.plist" >/dev/null 2>&1 \
@@ -124,13 +133,15 @@ jobs:
 
       - name: Upload to TestFlight
         env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           set -eu
           KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
-          echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEY"
+          [ -n "$ASC_KEY_P8" ] || { echo "Set the ASC_KEY_P8 secret" >&2; exit 1; }
+          case "$ASC_KEY_P8" in
+            *"BEGIN PRIVATE KEY"*) printf '%s\n' "$ASC_KEY_P8" > "$KEY" ;;
+            *) echo "$ASC_KEY_P8" | base64 --decode > "$KEY" ;;
+          esac
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -151,7 +162,8 @@ jobs:
             -exportPath "$RUNNER_TEMP/export" \
             -authenticationKeyPath "$KEY" \
             -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" > "$RUNNER_TEMP/export.log" 2>&1 \
+            || { grep -E "error|Error" "$RUNNER_TEMP/export.log" | tail -40; exit 1; }
           echo "Uploaded build ${{ github.run_number }}. It shows up in TestFlight after Apple finishes processing (usually 5-30 min)."
 
       - name: Clean up keychain
