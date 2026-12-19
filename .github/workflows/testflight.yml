@@ -1,0 +1,159 @@
+# Builds the engine (libtfqwen4.a) and the app, signs it for the App Store and uploads it to TestFlight.
+#
+# Repository secrets (Settings > Secrets and variables > Actions > Secrets):
+#   IOS_DIST_P12_BASE64     Apple Distribution certificate + private key (.p12), base64
+#   IOS_DIST_P12_PASSWORD   password of that .p12
+#   IOS_PROFILE_BASE64      App Store provisioning profile (.mobileprovision), base64
+#   ASC_KEY_ID              App Store Connect API key ID
+#   ASC_ISSUER_ID           App Store Connect API issuer ID
+#   ASC_KEY_P8_BASE64       App Store Connect API key (.p8), base64
+# Repository variable (Settings > Secrets and variables > Actions > Variables):
+#   BUNDLE_ID               e.g. com.dedeha39.pocket35b (must match the App ID and the profile)
+#
+# The engine source lives on this repository's `engine` branch (ThinkOffApp/TensorFold at the commit in ENGINE_PINS.json).
+
+name: TestFlight
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+
+concurrency:
+  group: testflight
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+    steps:
+      - name: Check out app
+        uses: actions/checkout@v4
+
+      - name: Check out engine
+        uses: actions/checkout@v4
+        with:
+          ref: engine
+          path: engine-src
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Cache Zig build
+        uses: actions/cache@v4
+        with:
+          path: |
+            engine-src/.zig-cache
+            ~/.cache/zig
+          key: zig-${{ runner.os }}-${{ hashFiles('engine-src/build.zig', 'engine-src/build.zig.zon', 'engine-src/zig/**/*.zig') }}
+          restore-keys: zig-${{ runner.os }}-
+
+      - name: Build engine (libtfqwen4.a)
+        working-directory: engine-src
+        run: |
+          set -eu
+          LIB=$(zig env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
+          if [ -z "$LIB" ]; then LIB=$(zig env | python3 -c 'import sys,json; print(json.load(sys.stdin)["lib_dir"])'); fi
+          tools/ios/zig_lib_ios.sh "$LIB" "$RUNNER_TEMP/zig-lib-ios"
+          zig build qwen4-app-lib -Dios-zig-lib="$RUNNER_TEMP/zig-lib-ios"
+          ls -la zig-out/ios
+          mkdir -p "$GITHUB_WORKSPACE/vendor/ios"
+          cp zig-out/ios/libtfqwen4.a zig-out/ios/tfqwen4.h "$GITHUB_WORKSPACE/vendor/ios/"
+
+      - name: Install signing certificate and profile
+        env:
+          P12_BASE64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.IOS_PROFILE_BASE64 }}
+        run: |
+          set -eu
+          [ -n "$BUNDLE_ID" ] || { echo "Set the BUNDLE_ID repository variable" >&2; exit 1; }
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/dist.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          PROFILE="$RUNNER_TEMP/app.mobileprovision"
+          echo "$PROFILE_BASE64" | base64 --decode > "$PROFILE"
+          security cms -D -i "$PROFILE" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
+          TEAM=$(/usr/libexec/PlistBuddy -c 'Print TeamIdentifier:0' "$RUNNER_TEMP/profile.plist")
+          APPID=$(/usr/libexec/PlistBuddy -c 'Print Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
+          [ "$APPID" = "$TEAM.$BUNDLE_ID" ] || { echo "Profile is for $APPID, expected $TEAM.$BUNDLE_ID" >&2; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print Entitlements:com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/profile.plist" >/dev/null 2>&1 \
+            || { echo "Profile lacks Increased Memory Limit: enable it on the App ID, then regenerate the profile" >&2; exit 1; }
+          for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$d"; cp "$PROFILE" "$d/$UUID.mobileprovision"
+          done
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          echo "TEAM_ID=$TEAM" >> "$GITHUB_ENV"
+
+      - name: Archive
+        run: |
+          set -eu
+          xcodegen generate
+          xcodebuild archive \
+            -project TensorFold.xcodeproj -scheme TensorFold -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/TensorFold.xcarchive" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            | tee "$RUNNER_TEMP/archive.log" | grep -E "error:|warning: .*sign|ARCHIVE" || true
+          test -d "$RUNNER_TEMP/TensorFold.xcarchive" || { tail -200 "$RUNNER_TEMP/archive.log"; exit 1; }
+
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -eu
+          KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEY"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key><dict><key>$BUNDLE_ID</key><string>$PROFILE_UUID</string></dict>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/TensorFold.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -authenticationKeyPath "$KEY" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          echo "Uploaded build ${{ github.run_number }}. It shows up in TestFlight after Apple finishes processing (usually 5-30 min)."
+
+      - name: Clean up keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
